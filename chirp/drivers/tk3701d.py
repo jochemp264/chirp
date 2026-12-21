@@ -1,29 +1,40 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Experimental Kenwood TK-3701D read-only CHIRP driver, v0.1.0.
+"""Experimental Kenwood TK-3701D read-only CHIRP driver, v0.2.0.
 
 Radio-to-PC cloning and offline image inspection only. No configuration
 write commands are implemented. Layout is based on one validated 128 KiB
 TK-3701D image and comparison with the manufacturer's channel tables.
-Digital common IDs, power, scan, and other settings are not decoded.
+Three zone views share one read-only memory image. Table indices,
+digital Common IDs and image identification are decoded; operational
+settings such as VOX and squelch still require investigation.
 """
 
 import hashlib
 import hmac
 import logging
-import os
 import struct
 import time
 
 from chirp import chirp_common, directory, errors, memmap
+from chirp.settings import (RadioSettings, RadioSettingGroup, RadioSetting,
+                            RadioSettingValueString)
 
 LOG = logging.getLogger(__name__)
-DRIVER_VERSION = "0.1.0"
+DRIVER_VERSION = "0.2.0"
 IMAGE_SIZE = 0x20000
 ZONE_TABLE = 0x10000
 ZONE_HEADER = 0xA0
 RECORD_SIZE = 0x60
 NUM_ZONES = 3
 CHANNELS_PER_ZONE = 16
+MODEL_SIGNATURE = b"PTK3701D"
+MODEL_SIGNATURE_OFFSET = 0x0980
+TONE_TABLE = 0xE800
+TONE_TABLE_COUNT = 38
+# Cross-checked against the KPG-202D Common ID field mapping (property
+# 0x015D); both its reader and editor access record byte 0x4E.
+# Independent on-radio verification is still pending.
+COMMON_ID_OFFSET = 0x4E
 BOUNDARIES = (
     0x0000, 0x0060, 0x02E0, 0x0600, 0x0610, 0x0620,
     0x0640, 0x0660, 0x06C0, 0x0700, 0x0740, 0x0780,
@@ -398,6 +409,37 @@ def _parse_channels(data):
     return records
 
 
+def _frequency_table_number(code, frequency, mode):
+    """Validate the stored selector against the documented PMR table."""
+    if mode == 0x44 and 1 <= code <= 16:
+        expected = 446006250 + (code - 1) * 12500
+        label = "A%02d" % code
+    elif mode == 0x11 and 1 <= code <= 32:
+        expected = (446103125 + (code - 1) * 6250 if code <= 16
+                    else 446003125 + (code - 17) * 6250)
+        label = "D%02d" % code
+    else:
+        return None
+    return label if expected == frequency else None
+
+
+def _tone_table_number(data, raw, rx, tx):
+    """Return the one-based analogue table number if both values agree."""
+    if not 1 <= raw <= TONE_TABLE_COUNT:
+        return None
+    entry = TONE_TABLE + (raw - 1) * 4
+    return raw if (_u16(data, entry), _u16(data, entry + 2)) == (rx, tx) else None
+
+
+def _readonly_text(group, key, label, value):
+    value = chirp_common.sanitize_string(str(value)) or "Not available"
+    setting = RadioSetting(
+        key, label,
+        RadioSettingValueString(0, max(24, len(value)), value, autopad=False))
+    setting.value.set_mutable(False)
+    group.append(setting)
+
+
 def _tone(raw):
     if raw in (0xFFFF, 0):
         return (None, None, None)
@@ -416,12 +458,13 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
     MODEL = "TK-3701D"
     BAUD_RATE = 9600
     _memsize = IMAGE_SIZE
+    _zone_number = None
 
     @classmethod
     def match_model(cls, filedata, filename):
-        # Raw images have no confirmed unique model signature. Require
-        # an explicit model-labelled filename and a coherent layout.
-        if "tk3701d" not in os.path.basename(filename).lower():
+        # The verified image includes the same model signature as the
+        # live identification response. Also require a coherent layout.
+        if filedata[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET + 8] != MODEL_SIGNATURE:
             return False
         try:
             _parse_channels(filedata)
@@ -433,9 +476,11 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
     def get_prompts(cls):
         prompts = chirp_common.RadioPrompts()
         prompts.info = (
-            "Experimental TK-3701D v0.1.0: read-only preview. "
-            "Digital channels are shown as DIG (dPMR); Common ID "
-            "and additional settings are not decoded. Do not upload."
+            "Experimental TK-3701D v0.2.0: read-only preview. "
+            "Separate zone views and read-only image information. "
+            "Digital channels are shown as DIG (dPMR) with decoded Common ID. "
+            "Common ID still awaits verification against radio announcements. "
+            "Do not upload."
         )
         prompts.pre_download = (
             "1. Turn the TK-3701D off.\n"
@@ -448,10 +493,12 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
 
     def get_features(self):
         rf = chirp_common.RadioFeatures()
-        rf.memory_bounds = (1, NUM_ZONES*CHANNELS_PER_ZONE)
+        is_parent = self._zone_number is None
+        rf.memory_bounds = (1, NUM_ZONES*CHANNELS_PER_ZONE
+                            if is_parent else CHANNELS_PER_ZONE)
         rf.has_bank = False
-        rf.has_settings = False
-        rf.has_sub_devices = False
+        rf.has_settings = is_parent
+        rf.has_sub_devices = is_parent
         rf.has_tuning_step = False
         rf.has_nostep_tuning = True
         rf.has_comment = True
@@ -469,13 +516,80 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         rf.valid_tuning_steps = [6.25, 12.5]
         rf.valid_skips = [""]
         rf.valid_characters = chirp_common.CHARSET_ASCII
-        rf.valid_name_length = 19
+        rf.valid_name_length = 19 if is_parent else 16
         return rf
 
     def process_mmap(self):
         self._channels = _parse_channels(self._mmap.get_packed())
 
+    def get_sub_devices(self):
+        if self._zone_number is not None or self._mmap is None:
+            return []
+        devices = []
+        data = self._mmap.get_packed()
+        for zone in range(1, NUM_ZONES + 1):
+            ptr = _u32(data, ZONE_TABLE + (zone - 1) * 4)
+            if ptr == 0xFFFFFFFF:
+                continue
+            # A single cloned image is shared; no additional serial session.
+            sub = type(self)(self._mmap)
+            sub._zone_number = zone
+            sub.VARIANT = "Zone %d" % zone
+            devices.append(sub)
+        return devices
+
+    def _flat_number(self, number):
+        maximum = (NUM_ZONES * CHANNELS_PER_ZONE if self._zone_number is None
+                   else CHANNELS_PER_ZONE)
+        if not isinstance(number, int) or not 1 <= number <= maximum:
+            raise errors.InvalidMemoryLocation("Invalid TK-3701D channel")
+        if self._zone_number is None:
+            return number
+        return (self._zone_number - 1) * CHANNELS_PER_ZONE + number
+
+    def get_settings(self):
+        """Read-only information; do not infer settings from unknown bytes."""
+        if self._mmap is None:
+            return RadioSettings()
+        data = self._mmap.get_packed()
+        info = RadioSettingGroup("image_info", "Radio / image information")
+        _readonly_text(info, "driver_version", "Driver version", DRIVER_VERSION)
+        _readonly_text(info, "access", "Access", "Read only - no upload")
+        _readonly_text(info, "model", "Model identification",
+                       _name(data[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+8]))
+        _readonly_text(info, "model_label", "Stored model name", _name(data[0x620:0x62C]))
+        _readonly_text(info, "image_size", "Image size (bytes)", len(data))
+        _readonly_text(info, "program_marker", "Programming software marker",
+                       _name(data[0x3711:0x3720]))
+        _readonly_text(info, "version_marker_a", "Stored version marker A",
+                       _name(data[0x36F1:0x36F8]))
+        _readonly_text(info, "version_marker_b", "Stored version marker B",
+                       _name(data[0x3700:0x3708]))
+        _readonly_text(info, "identified_channels", "Configured channels", len(self._channels))
+        zones = RadioSettingGroup("zones", "Zones")
+        for zone in range(1, NUM_ZONES + 1):
+            ptr = _u32(data, ZONE_TABLE + (zone - 1) * 4)
+            if ptr == 0xFFFFFFFF:
+                continue
+            entries = [r for r in self._channels.values() if r[0] == zone]
+            label = _name(data[ptr+7:ptr+23]) or "ZONE %d" % zone
+            nfm = sum(r[8] == 0x44 for r in entries)
+            dig = sum(r[8] == 0x11 for r in entries)
+            _readonly_text(zones, "zone%d" % zone, "Zone %d" % zone,
+                           "%s | %d analog / %d digital" % (label, nfm, dig))
+        diagnostic = RadioSettingGroup("status", "Decoding status")
+        _readonly_text(diagnostic, "digital", "Digital Common ID",
+                       "Decoded; awaiting radio confirmation")
+        _readonly_text(diagnostic, "other", "VOX / squelch / keys / battery saver",
+                       "Not yet verified")
+        return RadioSettings(info, zones, diagnostic)
+
+    def set_settings(self, settings):
+        raise errors.RadioError("Changing settings is disabled in this read-only preview.")
+
     def sync_in(self):
+        if self._zone_number is not None:
+            raise errors.RadioError("Download through the main TK-3701D radio.")
         status = chirp_common.Status()
         status.msg = "Entering TK-3701D programming mode"
         status.max = IMAGE_SIZE
@@ -507,7 +621,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         # Keep this as the first and only operation: not a single serial
         # byte may be sent by an upload attempt.
         raise errors.RadioError(
-            "Upload disabled: TK-3701D v0.1.0 is a read-only preview.")
+            "Upload disabled: TK-3701D v0.2.0 is a read-only preview.")
 
     def set_memory(self, memory):
         raise errors.RadioError("Editing is disabled in this read-only preview.")
@@ -516,17 +630,18 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         raise errors.RadioError("Deleting is disabled in this read-only preview.")
 
     def get_memory(self, number):
-        if not 1 <= number <= NUM_ZONES*CHANNELS_PER_ZONE:
-            raise errors.InvalidMemoryLocation("Invalid TK-3701D channel")
+        flat_number = self._flat_number(number)
         mem = chirp_common.Memory(number=number)
-        row = self._channels.get(number)
+        row = self._channels.get(flat_number)
         if row is None:
             mem.empty = True
             mem.immutable = ["empty"]
             return mem
         (zone, label, channel, name, rx, tx, rxtone, txtone, mode,
          offset) = row
-        mem.name = ("Z%d %s" % (zone, name or "CH %d" % channel))[:19]
+        name = chirp_common.sanitize_string(name or "CH %d" % channel)
+        mem.name = (("Z%d %s" % (zone, name))[:19]
+                    if self._zone_number is None else name[:16])
         mem.freq = rx
         mem.offset = 0
         if tx == 0xFFFFFFFF:
@@ -539,6 +654,14 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         mem.mode = "NFM" if mode == 0x44 else "DIG"
         mem.tuning_step = 12.5 if mode == 0x44 else 6.25
         mem.comment = "%s / channel %d" % (label, channel)
+        data = self._mmap.get_packed()
+        rec = data[offset:offset+RECORD_SIZE]
+        freq_table = _frequency_table_number(rec[0x33], rx, mode)
+        if freq_table:
+            mem.comment += " | Table %s" % freq_table
+        extra = RadioSettingGroup("extra", "Channel information")
+        if freq_table:
+            _readonly_text(extra, "frequency_table", "Frequency table", freq_table)
         if mode == 0x44:
             try:
                 chirp_common.split_tone_decode(
@@ -549,10 +672,22 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
                     mem.rx_dtcs = mem.dtcs
             except errors.RadioError:
                 mem.comment += " | Analog tone encoding not understood"
+            tone_table = _tone_table_number(data, rec[0x1D], rxtone, txtone)
+            if tone_table is not None:
+                mem.comment += " | QT/DQT %d" % tone_table
+                _readonly_text(extra, "tone_table", "QT/DQT table", tone_table)
         else:
-            mem.comment += " | dPMR - Common ID not decoded"
-            # Do not advertise potentially inactive analog tone fields
-            # as digital signalling parameters.
+            common_id = rec[COMMON_ID_OFFSET]
+            if 1 <= common_id <= 255:
+                mem.comment += " | dPMR Common ID %d" % common_id
+                _readonly_text(extra, "common_id", "Common ID", common_id)
+            else:
+                mem.comment += " | dPMR Common ID unknown"
+                _readonly_text(extra, "common_id", "Common ID",
+                               "Unrecognized value %d" % common_id)
+            # Analogue QT/DQT data remains in digital records and is not
+            # displayed as active signaling. Common ID is a separate byte.
+        mem.extra = extra
         mem.immutable = [
             "empty", "name", "freq", "offset", "duplex", "mode",
             "tmode", "rtone", "ctone", "dtcs", "rx_dtcs",
@@ -562,7 +697,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         return mem
 
     def get_raw_memory(self, number):
-        row = self._channels.get(number)
+        row = self._channels.get(self._flat_number(number))
         if row is None:
             return "Empty channel"
         start = row[-1]
