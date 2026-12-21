@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Experimental Kenwood TK-3701D CHIRP driver, v0.4.0.
+"""Experimental TK-3701D CHIRP driver, v0.5.0-alpha12.
 
-Radio-to-PC cloning and conservative offline editing of existing channel
-records only. All serial configuration write commands remain blocked.
-The editor preserves all bytes outside the selected channel's known
-fields and one-bit scan/VOX flags. Upload and modification of the radio's
-front-panel lock, general settings, zone layout and mode are not supported.
-
-Tested against two 128 KiB TK-3701D images. Writable channel field
-locations and table selectors were cross-checked against the OEM
-programming software. Offline round trips are NOT validation on hardware.
+Read and offline edit as in v0.4.0. First hardware upload trial is
+restricted to Porto 3's verified configuration and ONLY zone 3/channel 1
+compander (0x11201 bit 3). The full normalized configuration must match
+the known Porto 3 image on disk and on the live radio. No arbitrary
+upload, lock modification, cross-radio clone or retry. Not a release.
 """
 
 import hashlib
@@ -19,6 +15,9 @@ import struct
 import time
 import functools
 import threading
+import os
+from pathlib import Path
+from datetime import datetime
 
 from chirp import chirp_common, directory, errors, memmap
 from chirp.settings import (RadioSettings, RadioSettingGroup, RadioSetting,
@@ -26,7 +25,7 @@ from chirp.settings import (RadioSettings, RadioSettingGroup, RadioSetting,
                             RadioSettingValueList)
 
 LOG = logging.getLogger(__name__)
-DRIVER_VERSION = "0.4.0"
+DRIVER_VERSION = "0.5.0-alpha12"
 IMAGE_SIZE = 0x20000
 ZONE_TABLE = 0x10000
 ZONE_HEADER = 0xA0
@@ -216,6 +215,7 @@ class _ReadSession:
     def __init__(self, pipe):
         self.pipe = pipe
         self.cipher = None
+        self.ident = None
 
     def _read_exact(self, size):
         result = bytearray()
@@ -288,6 +288,7 @@ class _ReadSession:
         p.baudrate = 38400
         time.sleep(0.05)
         ident = self._exchange(0x0010)
+        self.ident = ident
         if not ident.startswith(b"PTK3701D") or len(ident) != 16:
             raise errors.RadioError("Not a recognized Kenwood TK-3701D")
         session_data = self._exchange(0x0058)
@@ -628,6 +629,224 @@ def _tone(raw):
     raise errors.RadioError("Unknown analog tone encoding 0x%04X" % raw)
 
 
+
+PORTO3_NORMALIZED_SHA = "6c640b4465880c8ef93766d6163724ab9e1dabc9d5f3c19130980d8c3e8dc6b8"
+UPLOAD_IDENT = bytes.fromhex("50 54 4b 33 37 30 31 44 ff ff 52 ff f9 fe 3f fd")
+UPLOAD_FLAG = 0x744
+UPLOAD_COMPANDER = 0x11201
+UPLOAD_STATE = frozenset((0x758, 0x763, *range(0x780, 0x786)))
+UPLOAD_RESET = 0x762
+UPLOAD_SECTOR = 17
+UPLOAD_START, UPLOAD_END = 0x11000, 0x12000
+UPLOAD_FINAL = bytes.fromhex("01 df 10 00 ff 00 00 00")
+
+def _upload_validate_state(image):
+    if len(image) != IMAGE_SIZE:
+        raise errors.RadioError("Incorrect TK-3701D image length")
+    if image[0x758] not in (0x00,0xff) or image[0x763] not in (1,2,3,0xff):
+        raise errors.RadioError("Unknown runtime status")
+    if image[UPLOAD_RESET] not in (1,0xff):
+        raise errors.RadioError("Unknown value at 0x0762")
+    if any(not (1 <= c <= 16 or c == 0xffff)
+           for c in struct.unpack_from("<HHH",image,0x780)):
+        raise errors.RadioError("Unknown runtime channel status")
+
+def _upload_digest(image):
+    _upload_validate_state(image)
+    if image[UPLOAD_COMPANDER] not in (0xf7,0xff):
+        raise errors.RadioError("Unknown compander value")
+    if image[UPLOAD_FLAG]!=0xff:
+        raise errors.RadioError("Programming flag is not FF; no write allowed")
+    if image[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+16]!=UPLOAD_IDENT:
+        raise errors.RadioError("Unexpected model record")
+    a=bytearray(image)
+    for i in UPLOAD_STATE | {UPLOAD_RESET}:
+        a[i]=0
+    a[UPLOAD_COMPANDER]=0xff
+    return hashlib.sha256(a).hexdigest()
+
+def _upload_validate_image(image):
+    if _upload_digest(image)!=PORTO3_NORMALIZED_SHA:
+        raise errors.RadioError(
+            "Alpha12 upload only supports the verified Porto 3 image and "
+            "Zone 3/channel 1 Compander. Other edits or radios are rejected.")
+    # Also validate that decoded field is the exact proven location.
+    rows=_parse_channels(image)
+    row=rows.get(33)
+    if row is None or row[0]!=3 or row[2]!=1 or row[8]!=0x44 or row[-1]+0x31!=UPLOAD_COMPANDER:
+        raise errors.RadioError("Unexpected known-channel layout")
+
+def _upload_check(expected,actual,*,allow_flag=False,allow_model_missing=False):
+    _upload_validate_state(actual)
+    a=bytearray(expected)
+    for i in UPLOAD_STATE | {UPLOAD_RESET}:
+        a[i]=actual[i]
+    if allow_flag and actual[UPLOAD_FLAG] in (0,0xff):
+        a[UPLOAD_FLAG]=actual[UPLOAD_FLAG]
+    if allow_model_missing and actual[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+16]==b"\xff"*16:
+        a[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+16]=b"\xff"*16
+    if bytes(a)!=actual:
+        diff=[i for i,(x,y) in enumerate(zip(a,actual)) if x!=y]
+        raise errors.RadioError("Unexpected configuration difference(s): "
+                                +", ".join("0x%05X"%i for i in diff[:12]))
+    LOG.info("Verified image SHA256 %s; flag %02X; 0x0762 %02X; compander %02X",
+             hashlib.sha256(actual).hexdigest(),actual[UPLOAD_FLAG],actual[UPLOAD_RESET],
+             actual[UPLOAD_COMPANDER])
+
+def _upload_payload(addr,data):
+    if addr%256 or not UPLOAD_START<=addr<UPLOAD_END or len(data)!=256:
+        raise errors.RadioError("Invalid sector block address or length")
+    idx=(addr-0x2000)//256
+    return struct.pack(">HBB",idx,1,0)+data+bytes(3)+bytes([sum(data)&255])
+
+def _upload_read_block(session,index):
+    result=session._exchange(0x51,struct.pack(">H2x",index),True)
+    if len(result)<5 or int.from_bytes(result[:2],"big")!=index:
+        raise errors.RadioError("Incorrect block readback index")
+    if len(result)==264 and result[2]==1:
+        block=result[4:260]
+        if (sum(block)&255)!=result[263]:
+            raise errors.RadioError("Incorrect block readback checksum")
+    elif len(result)==8 and result[2]==0x10:
+        block=bytes([result[4]])*256
+    else:
+        raise errors.RadioError("Unknown block readback format")
+    return block
+
+def _upload_write_once(session, command, payload, pending):
+    # All writes must have been generated from the exact validated target;
+    # remove authorization BEFORE sending so no retry is possible.
+    if session.cipher is None or (command,payload) not in pending:
+        raise errors.RadioError("Unapproved or repeated hardware write")
+    pending.remove((command,payload))
+    body=_make_body(command,payload)
+    body=session.cipher.encrypt(body+bytes((-len(body))%8))
+    frame=CRYPT_MAGIC+struct.pack(">H",len(body))+body
+    LOG.info("TX write 0x%04X, %d bytes, prefix %s",command,len(payload),payload[:8].hex(" "))
+    p=session.pipe
+    p.timeout=20 if command==0x50 else 10
+    try:
+        if p.write(frame)!=len(frame):
+            raise errors.RadioError("Incomplete write")
+        p.flush()
+        hdr=session._read_exact(8)
+        if hdr[:6]!=CRYPT_MAGIC:
+            raise errors.RadioError("Unexpected write response header")
+        n=int.from_bytes(hdr[6:],"big")
+        if not 16<=n<=1024 or n%8:
+            raise errors.RadioError("Invalid write response length")
+        response=session.cipher.decrypt(session._read_exact(n))
+        cmd,status,version,length=struct.unpack_from(">HBB6xH",response)
+        if cmd!=command or status!=0x10 or version!=1 or length:
+            raise errors.RadioError("Write not unambiguously acknowledged")
+        LOG.info("ACK 0x%04X",command)
+    finally:
+        p.timeout=1.5
+
+def _upload_save(path,data):
+    with path.open("xb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    if path.read_bytes()!=data:
+        raise errors.RadioError("Backup readback failed: %s"%path)
+
+def _upload_porto3(session,desired,report,backup_root=None):
+    """Bounded upload. Both configurations are validated before any write."""
+    _upload_validate_image(desired)
+    report("Entering programming mode; experimental Porto 3 only",0)
+    session.enter()
+    if session.ident!=UPLOAD_IDENT:
+        raise errors.RadioError("Unexpected exact live model identification")
+    def capture(message,start,end):
+        return session.download(lambda n:report(message,start+int((end-start)*n/IMAGE_SIZE)))
+    before=capture("Reading full live configuration",0,25)
+    _upload_validate_image(before)
+    goal=bytearray(before)
+    goal[UPLOAD_COMPANDER]=desired[UPLOAD_COMPANDER]
+    goal=bytes(goal)
+    if goal==before:
+        report("No supported changes; no configuration write",100)
+        return
+    _upload_check(goal,desired)
+    if [i for i,(a,b) in enumerate(zip(before,goal)) if a!=b]!=[UPLOAD_COMPANDER]:
+        raise errors.RadioError("Unexpected change outside the permitted compander bit")
+    root=Path(backup_root) if backup_root is not None else Path.home()/"tk3701d-chirp-backups"
+    root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    out=root/("upload_"+datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+    out.mkdir(mode=0o700,exist_ok=False)
+    LOG.info("Experimental Porto 3 backup: %s",out)
+    erase=bool((before[UPLOAD_COMPANDER]^goal[UPLOAD_COMPANDER])&goal[UPLOAD_COMPANDER])
+    erased=bytearray(before)
+    erased[UPLOAD_START:UPLOAD_END]=b"\xff"*4096
+    erased=bytes(erased)
+    addrs=range(UPLOAD_START,UPLOAD_END,256) if erase else ((UPLOAD_COMPANDER//256)*256,)
+    blocks=[(addr,goal[addr:addr+256],_upload_payload(addr,goal[addr:addr+256]))
+            for addr in addrs if goal[addr:addr+256]!=b"\xff"*256]
+    if len(blocks)!=(8 if erase else 1):
+        raise errors.RadioError("Unexpected number of nonempty restoration blocks")
+    if goal[0x1ff00:]!=b"\xff"*256:
+        raise errors.RadioError("Last flash block is not empty")
+    backs={"before.bin":before,"expected.bin":goal,
+           "sector_before.bin":before[UPLOAD_START:UPLOAD_END],
+           "sector_target.bin":goal[UPLOAD_START:UPLOAD_END],
+           "ident.bin":session.ident}
+    if erase:
+        backs["expected_erased.bin"]=erased
+    for name,data in backs.items():
+        _upload_save(out/name,data)
+    if any((out/name).read_bytes()!=data for name,data in backs.items()):
+        raise errors.RadioError("Backup verification failed")
+    model=goal[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+16]
+    model_data=struct.pack(">IHH",MODEL_SIGNATURE_OFFSET,0,16)+model+bytes([sum(model)&255])
+    erase_data=struct.pack(">H2x",UPLOAD_SECTOR)
+    pending={(0x54,payload) for _,_,payload in blocks}
+    pending.update(((0x54,UPLOAD_FINAL),(0xf0,bytes(4))))
+    if erase:
+        pending.update(((0x50,erase_data),(0x56,model_data)))
+    def send(command,payload):
+        _upload_write_once(session,command,payload,pending)
+    try:
+        if erase:
+            report("Erasing only sector 17",26)
+            send(0x50,erase_data)
+            after=capture("Verifying sector erase",27,45)
+            _upload_save(out/"after_erase.bin",after)
+            _upload_check(erased,after,allow_flag=True,allow_model_missing=True)
+        for i,(addr,block,payload) in enumerate(blocks):
+            index=(addr-0x2000)//256
+            report("Writing and verifying block %d"%index,45+int(i*20/len(blocks)))
+            send(0x54,payload)
+            received=_upload_read_block(session,index)
+            _upload_save(out/("readback_%03d.bin"%index),received)
+            if received!=block:
+                raise errors.RadioError("Block %d did not verify"%index)
+        after=capture("Verifying full configuration",65,82)
+        _upload_save(out/"after_rebuild.bin",after)
+        _upload_check(goal,after,allow_flag=erase,allow_model_missing=erase)
+        if erase and after[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+16]!=model:
+            send(0x56,model_data)
+            after=capture("Verifying restored model record",82,85)
+            _upload_save(out/"after_model.bin",after)
+            _upload_check(goal,after,allow_flag=True)
+        if after[0x1ff00:]!=b"\xff"*256:
+            raise errors.RadioError("Unexpected contents in last block")
+        report("Finalizing programming session",85)
+        send(0x54,UPLOAD_FINAL)
+        after=capture("Final full configuration check",86,98)
+        _upload_save(out/"after_last_block.bin",after)
+        _upload_check(goal,after)
+        send(0xf0,bytes(4))
+        report("Verified and closed; power-cycle and download independently",100)
+        LOG.info("Porto 3 upload successful; independent verification still required")
+    except BaseException as exc:
+        LOG.exception("Experimental upload stopped. DO NOT retry. Backups: %s",out)
+        if isinstance(exc,(KeyboardInterrupt,SystemExit)):
+            raise
+        raise errors.RadioError("Upload may be incomplete. DO NOT retry. "
+                                "Preserve backup %s. Error: %s"%(out,exc)) from exc
+
+
 def _image_locked(method):
     @functools.wraps(method)
     def locked(self, *args, **kwargs):
@@ -662,10 +881,10 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
     def get_prompts(cls):
         prompts = chirp_common.RadioPrompts()
         prompts.info = (
-            "Experimental TK-3701D v0.4.0: offline editor. "
-            "Edit existing channels only; save changes to a NEW image file. "
-            "Upload is disabled; no radio configuration will be written. "
-            "Radio validation of the edited fields is still pending."
+            "Experimental TK-3701D v0.5.0-alpha12. "
+            "Offline editing is available as before. Hardware upload is "
+            "restricted to the known Porto 3 configuration, Zone 3 / channel 1 "
+            "Compander only. Other changes are rejected. Test radio only."
         )
         prompts.pre_download = (
             "1. Turn the TK-3701D off.\n"
@@ -673,7 +892,17 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
             "3. Turn the radio on, then click OK.\n"
             "4. Power-cycle the radio after the download or any error."
         )
-        prompts.pre_upload = "Upload is disabled in this offline editor."
+        prompts.pre_upload = (
+            "EXPERIMENTAL: connect TEST PORTO 3 ONLY.\n"
+            "The sole supported hardware edit is Zone 3 / channel 1 Compander. "
+            "Upload can erase and rebuild flash sector 17. Hardware damage or "
+            "configuration loss remains possible.\n"
+            "Turn the radio off and back on before clicking OK. "
+            "Do not disconnect or power off during the upload. "
+            "A full backup is saved in ~/tk3701d-chirp-backups before writing. "
+            "After success, power-cycle and download independently. "
+            "If upload fails, do NOT retry; preserve the backup and log."
+        )
         return prompts
 
     @_image_locked
@@ -760,7 +989,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         self._channels = _parse_channels(data)
         info = RadioSettingGroup("image_info", "Radio / image information")
         _readonly_text(info, "driver_version", "Driver version", DRIVER_VERSION)
-        _readonly_text(info, "access", "Access", "Offline editor - no radio upload")
+        _readonly_text(info, "access", "Access", "Experimental upload: Porto 3 / Z3 CH1 Compander only")
         _readonly_text(info, "model", "Model identification",
                        _name(data[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+8]))
         _readonly_text(info, "model_label", "Stored model name", _name(data[0x620:0x62C]))
@@ -826,11 +1055,28 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
             # CHIRP owns the port. No untested exit command is transmitted.
             session.cipher = None
 
+    @_image_locked
     def sync_out(self):
-        # Keep this as the first and only operation: not a single serial
-        # byte may be sent by an upload attempt.
-        raise errors.RadioError(
-            "Upload disabled: TK-3701D v0.4.0 only edits local images.")
+        if self._zone_number is not None:
+            raise errors.RadioError("Upload through the main TK-3701D radio.")
+        if self._mmap is None:
+            raise errors.RadioError("No image to upload.")
+        desired = bytes(self._mmap.get_packed())
+        status = chirp_common.Status()
+        status.max = 100
+        def report(message, count):
+            status.msg = message
+            status.cur = count
+            self.status_fn(status)
+        session = _ReadSession(self.pipe)
+        try:
+            _upload_porto3(session, desired, report)
+        except errors.RadioError:
+            raise
+        except Exception as exc:
+            raise errors.RadioError("TK-3701D upload failed: %s" % exc) from exc
+        finally:
+            session.cipher = None
 
     def _plan_memory_update(self, memory):
         """Construct and validate a patch, without touching the live map.
