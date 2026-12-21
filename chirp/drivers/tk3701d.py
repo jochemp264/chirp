@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Experimental TK-3701D CHIRP driver, v0.5.0-alpha12.
+"""Experimental TK-3701D CHIRP driver, v0.5.0-alpha13.
 
 Read and offline edit as in v0.4.0. First hardware upload trial is
 restricted to Porto 3's verified configuration and ONLY zone 3/channel 1
@@ -25,7 +25,7 @@ from chirp.settings import (RadioSettings, RadioSettingGroup, RadioSetting,
                             RadioSettingValueList)
 
 LOG = logging.getLogger(__name__)
-DRIVER_VERSION = "0.5.0-alpha12"
+DRIVER_VERSION = "0.5.0-alpha13"
 IMAGE_SIZE = 0x20000
 ZONE_TABLE = 0x10000
 ZONE_HEADER = 0xA0
@@ -668,7 +668,7 @@ def _upload_digest(image):
 def _upload_validate_image(image):
     if _upload_digest(image)!=PORTO3_NORMALIZED_SHA:
         raise errors.RadioError(
-            "Alpha12 upload only supports the verified Porto 3 image and "
+            "Alpha13 upload only supports the verified Porto 3 image and "
             "Zone 3/channel 1 Compander. Other edits or radios are rejected.")
     # Also validate that decoded field is the exact proven location.
     rows=_parse_channels(image)
@@ -726,8 +726,17 @@ def _upload_write_once(session, command, payload, pending):
     p=session.pipe
     p.timeout=20 if command==0x50 else 10
     try:
-        if p.write(frame)!=len(frame):
-            raise errors.RadioError("Incomplete write")
+        written = p.write(frame)
+        # CHIRP serialtrace.SerialTrace.write calls the underlying pyserial
+        # write but does not return the byte count. None is not an ACK:
+        # flush and require the exact validated radio response below.
+        # If a transport does return a byte count, a short write still fails.
+        if written is not None and (type(written) is not int or written != len(frame)):
+            raise errors.RadioError(
+                "Incomplete write: transport returned %r for %d bytes"
+                % (written, len(frame)))
+        LOG.debug("Write result %r; awaiting exact radio ACK 0x%04X",
+                  written, command)
         p.flush()
         hdr=session._read_exact(8)
         if hdr[:6]!=CRYPT_MAGIC:
@@ -881,7 +890,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
     def get_prompts(cls):
         prompts = chirp_common.RadioPrompts()
         prompts.info = (
-            "Experimental TK-3701D v0.5.0-alpha12. "
+            "Experimental TK-3701D v0.5.0-alpha13. "
             "Offline editing is available as before. Hardware upload is "
             "restricted to the known Porto 3 configuration, Zone 3 / channel 1 "
             "Compander only. Other changes are rejected. Test radio only."
