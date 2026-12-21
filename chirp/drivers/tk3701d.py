@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Experimental Kenwood TK-3701D read-only CHIRP driver, v0.2.0.
+"""Experimental Kenwood TK-3701D read-only CHIRP driver, v0.3.0.
 
 Radio-to-PC cloning and offline image inspection only. No configuration
-write commands are implemented. Layout is based on one validated 128 KiB
-TK-3701D image and comparison with the manufacturer's channel tables.
-Three zone views share one read-only memory image. Table indices,
-digital Common IDs and image identification are decoded; operational
-settings such as VOX and squelch still require investigation.
+write commands are implemented. Layout was tested on two 128 KiB
+TK-3701D dumps. Three zone views share one read-only image. General settings (VOX, squelch, PTT tones), channel
+scan/VOX flags and BCL are decoded from KPG-202D's field accessors.
+The two samples have identical decoded configuration, so the settings still
+require independent verification on a radio with deliberately changed
+settings. Upload/edit remains blocked.
 """
 
 import hashlib
@@ -20,7 +21,7 @@ from chirp.settings import (RadioSettings, RadioSettingGroup, RadioSetting,
                             RadioSettingValueString)
 
 LOG = logging.getLogger(__name__)
-DRIVER_VERSION = "0.2.0"
+DRIVER_VERSION = "0.3.0"
 IMAGE_SIZE = 0x20000
 ZONE_TABLE = 0x10000
 ZONE_HEADER = 0xA0
@@ -440,6 +441,101 @@ def _readonly_text(group, key, label, value):
     group.append(setting)
 
 
+# KPG-202D property getters and value tables:
+# 0x202 (squelch), 0x209..0x20E and 0x2DC (VOX),
+# 0x225/0x234/0x235/0x2AE (PTT tones).
+# A stored flag of zero represents Enable, not Disable.
+def _enabled(bit):
+    return "Disabled" if bit else "Enabled"
+
+
+def _enum(raw, values):
+    return values.get(raw, "Unrecognized value (%d)" % raw)
+
+
+def _number(raw, maximum, suffix="", minimum=0):
+    if minimum <= raw <= maximum:
+        return "%d%s" % (raw, suffix)
+    return "Unrecognized value (%d)" % raw
+
+
+def _general_settings(data):
+    audio = RadioSettingGroup("audio", "Audio / squelch")
+    _readonly_text(audio, "squelch_level", "Squelch level",
+                   _number(data[0x1150], 9))
+    _readonly_text(audio, "ptt_proceed_tone", "PTT proceed tone",
+                   _enabled(data[0x4120] & 0x10))
+    _readonly_text(audio, "ptt_proceed_delay", "PTT proceed tone delay",
+                   "%d ms" % _u16(data, 0x4138))
+    _readonly_text(audio, "ptt_release_tone", "PTT release tone",
+                   _enabled(data[0x4121] & 1))
+    _readonly_text(audio, "tx_tone_level", "Transmit tone level",
+                   _enum(data[0x4123], {n: "%d dB" % (-2*(n-3))
+                                         for n in range(3, 14)}))
+
+    vox = RadioSettingGroup("vox", "VOX")
+    _readonly_text(vox, "vox_function", "VOX function",
+                   _enabled(data[0x115E] & 1))
+    _readonly_text(vox, "vox_type", "VOX type",
+                   _enum((data[0x115E] >> 6) & 1,
+                         {0: "Semi-VOX", 1: "VOX"}))
+    gain = data[0x1151]
+    _readonly_text(vox, "vox_gain", "VOX gain level",
+                   "Off" if gain == 0 else _number(gain, 10, minimum=1))
+    _readonly_text(vox, "vox_delay", "VOX delay time",
+                   _enum(data[0x4151],
+                         {6: "0.1 s", 0: "0.3 s", 1: "0.5 s",
+                          2: "1.0 s", 3: "1.5 s", 5: "3.0 s"}))
+    _readonly_text(vox, "vox_cancel_ptt", "Cancel VOX by PTT",
+                   _enabled(data[0x4122] & 2))
+    _readonly_text(vox, "vox_proceed_tone", "VOX proceed tone",
+                   _enabled(data[0x4122] & 4))
+    _readonly_text(vox, "vox_tx_inhibit_rx", "Transmit inhibit while receiving",
+                   _enabled(data[0x4122] & 8))
+    return audio, vox
+
+
+def _channel_bitmap(data, zone, offset, bitmap):
+    """Use the zone's one-based bitmap base and record's ordinal slot.
+
+    KPG property 0x10A addresses scan-add at 0x700; 0x15E uses a
+    separate bitmap at 0x1190 for VOX. Both use a cleared bit to enable.
+    Validate the geometry rather than assuming flat CHIRP numbering.
+    """
+    ptr = _u32(data, ZONE_TABLE + (zone - 1)*4)
+    start = _u16(data, ptr + 3)
+    count = _u16(data, ptr + 5)
+    delta = offset - ptr - ZONE_HEADER
+    slot, remainder = divmod(delta, RECORD_SIZE)
+    bit = start - 1 + slot
+    if remainder or not 1 <= start <= 512 or not 0 <= slot < count:
+        return None
+    if not 0 <= bit < 512:
+        return None
+    return bool(data[bitmap + bit//8] & (1 << (bit % 8)))
+
+
+def _channel_settings(extra, mem, data, zone, offset, mode, rec):
+    scan = _channel_bitmap(data, zone, offset, 0x700)
+    if scan is not None:
+        mem.skip = "S" if scan else ""
+        _readonly_text(extra, "scan_add", "Scan add", "No" if scan else "Yes")
+    else:
+        _readonly_text(extra, "scan_add", "Scan add", "Unknown bitmap index")
+    vox = _channel_bitmap(data, zone, offset, 0x1190)
+    _readonly_text(extra, "channel_vox", "Channel VOX",
+                   "Unknown bitmap index" if vox is None else _enabled(vox))
+    # KPG channel property 0x106: BCL uses the low nibble for analog.
+    # Do not infer the digital BCL mapping from other digital standards.
+    if mode == 0x44:
+        bcl = _enum(rec[0x15] & 0x0F,
+                    {0: "No", 1: "Carrier only", 2: "Incorrect QT/DQT",
+                     3: "Correct QT/DQT"})
+        _readonly_text(extra, "compander", "Compander",
+                       _enabled(rec[0x31] & 8))
+        _readonly_text(extra, "busy_channel_lockout", "Busy channel lockout", bcl)
+
+
 def _tone(raw):
     if raw in (0xFFFF, 0):
         return (None, None, None)
@@ -476,8 +572,8 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
     def get_prompts(cls):
         prompts = chirp_common.RadioPrompts()
         prompts.info = (
-            "Experimental TK-3701D v0.2.0: read-only preview. "
-            "Separate zone views and read-only image information. "
+            "Experimental TK-3701D v0.3.0: read-only preview. "
+            "Separate zone views, read-only general and channel settings. "
             "Digital channels are shown as DIG (dPMR) with decoded Common ID. "
             "Common ID still awaits verification against radio announcements. "
             "Do not upload."
@@ -514,7 +610,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         rf.valid_duplexes = ["", "split", "off"]
         rf.valid_bands = [(446000000, 446200000)]
         rf.valid_tuning_steps = [6.25, 12.5]
-        rf.valid_skips = [""]
+        rf.valid_skips = ["", "S"]
         rf.valid_characters = chirp_common.CHARSET_ASCII
         rf.valid_name_length = 19 if is_parent else 16
         return rf
@@ -580,9 +676,12 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         diagnostic = RadioSettingGroup("status", "Decoding status")
         _readonly_text(diagnostic, "digital", "Digital Common ID",
                        "Decoded; awaiting radio confirmation")
-        _readonly_text(diagnostic, "other", "VOX / squelch / keys / battery saver",
-                       "Not yet verified")
-        return RadioSettings(info, zones, diagnostic)
+        _readonly_text(diagnostic, "general", "General and channel settings",
+                       "Decoded from KPG; changed-setting radio test pending")
+        _readonly_text(diagnostic, "other", "Keys / battery saver / TOT / voice",
+                       "Not yet decoded")
+        audio, vox = _general_settings(data)
+        return RadioSettings(info, audio, vox, zones, diagnostic)
 
     def set_settings(self, settings):
         raise errors.RadioError("Changing settings is disabled in this read-only preview.")
@@ -621,7 +720,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         # Keep this as the first and only operation: not a single serial
         # byte may be sent by an upload attempt.
         raise errors.RadioError(
-            "Upload disabled: TK-3701D v0.2.0 is a read-only preview.")
+            "Upload disabled: TK-3701D v0.3.0 is a read-only preview.")
 
     def set_memory(self, memory):
         raise errors.RadioError("Editing is disabled in this read-only preview.")
@@ -687,6 +786,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
                                "Unrecognized value %d" % common_id)
             # Analogue QT/DQT data remains in digital records and is not
             # displayed as active signaling. Common ID is a separate byte.
+        _channel_settings(extra, mem, data, zone, offset, mode, rec)
         mem.extra = extra
         mem.immutable = [
             "empty", "name", "freq", "offset", "duplex", "mode",
