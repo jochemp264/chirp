@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Experimental Kenwood TK-3701D read-only CHIRP driver, v0.3.0.
+"""Experimental Kenwood TK-3701D CHIRP driver, v0.4.0.
 
-Radio-to-PC cloning and offline image inspection only. No configuration
-write commands are implemented. Layout was tested on two 128 KiB
-TK-3701D dumps. Three zone views share one read-only image. General settings (VOX, squelch, PTT tones), channel
-scan/VOX flags and BCL are decoded from KPG-202D's field accessors.
-The two samples have identical decoded configuration, so the settings still
-require independent verification on a radio with deliberately changed
-settings. Upload/edit remains blocked.
+Radio-to-PC cloning and conservative offline editing of existing channel
+records only. All serial configuration write commands remain blocked.
+The editor preserves all bytes outside the selected channel's known
+fields and one-bit scan/VOX flags. Upload and modification of the radio's
+front-panel lock, general settings, zone layout and mode are not supported.
+
+Tested against two 128 KiB TK-3701D images. Writable channel field
+locations and table selectors were cross-checked against the OEM
+programming software. Offline round trips are NOT validation on hardware.
 """
 
 import hashlib
@@ -15,13 +17,16 @@ import hmac
 import logging
 import struct
 import time
+import functools
+import threading
 
 from chirp import chirp_common, directory, errors, memmap
 from chirp.settings import (RadioSettings, RadioSettingGroup, RadioSetting,
-                            RadioSettingValueString)
+                            RadioSettingValueString, RadioSettingValueInteger,
+                            RadioSettingValueList)
 
 LOG = logging.getLogger(__name__)
-DRIVER_VERSION = "0.3.0"
+DRIVER_VERSION = "0.4.0"
 IMAGE_SIZE = 0x20000
 ZONE_TABLE = 0x10000
 ZONE_HEADER = 0xA0
@@ -495,7 +500,7 @@ def _general_settings(data):
     return audio, vox
 
 
-def _channel_bitmap(data, zone, offset, bitmap):
+def _channel_bitmap_address(data, zone, offset, bitmap):
     """Use the zone's one-based bitmap base and record's ordinal slot.
 
     KPG property 0x10A addresses scan-add at 0x700; 0x15E uses a
@@ -512,7 +517,75 @@ def _channel_bitmap(data, zone, offset, bitmap):
         return None
     if not 0 <= bit < 512:
         return None
-    return bool(data[bitmap + bit//8] & (1 << (bit % 8)))
+    # Guard against malformed zone headers aliasing the same bitmap bit.
+    for zi in range(NUM_ZONES):
+        if zi == zone - 1:
+            continue
+        other = _u32(data, ZONE_TABLE + zi*4)
+        if other == 0xFFFFFFFF:
+            continue
+        if not 0x103F0 <= other <= len(data) - ZONE_HEADER:
+            return None
+        first = _u16(data, other+3) - 1
+        length = _u16(data, other+5)
+        if not 0 <= first < 512 or first+length > 512:
+            return None
+        if first <= bit < first+length:
+            return None
+    return bitmap + bit//8, 1 << (bit % 8)
+
+
+def _channel_bitmap(data, zone, offset, bitmap):
+    address = _channel_bitmap_address(data, zone, offset, bitmap)
+    if address is None:
+        return None
+    pos, mask = address
+    return bool(data[pos] & mask)
+
+
+def _choice(group, key, label, options, value):
+    values = list(options)
+    group.append(RadioSetting(key, label, RadioSettingValueList(
+        values, current_index=values.index(value))))
+
+
+BCL_OPTIONS = ("No", "Carrier only", "Incorrect QT/DQT", "Correct QT/DQT")
+
+
+def _tone_entries(data):
+    """Only existing, recognized symmetric table entries are editable."""
+    entries = {}
+    for number in range(1, TONE_TABLE_COUNT + 1):
+        pair = struct.unpack_from("<HH", data, TONE_TABLE + (number-1)*4)
+        if pair[0] != pair[1]:
+            continue
+        try:
+            kind, value, polarity = _tone(pair[0])
+        except errors.RadioError:
+            continue
+        if kind == "Tone":
+            label = "%02d | %.1f Hz" % (number, value)
+        elif kind == "DTCS" and polarity == "N":
+            label = "%02d | D%03dN" % (number, value)
+        else:
+            continue
+        entries[number] = (pair, kind, value, label)
+    return entries
+
+
+def _tone_table_options(data):
+    return {entry[3]: number
+            for number, entry in _tone_entries(data).items()}
+
+
+def _frequency_selector(frequency, mode):
+    limit = 16 if mode == 0x44 else 32
+    for code in range(1, limit + 1):
+        if _frequency_table_number(code, frequency, mode):
+            return code
+    raise errors.RadioError(
+        "Use an existing %s PMR446 table frequency" %
+        ("analog (A01-A16)" if mode == 0x44 else "dPMR (D01-D32)"))
 
 
 def _channel_settings(extra, mem, data, zone, offset, mode, rec):
@@ -523,17 +596,24 @@ def _channel_settings(extra, mem, data, zone, offset, mode, rec):
     else:
         _readonly_text(extra, "scan_add", "Scan add", "Unknown bitmap index")
     vox = _channel_bitmap(data, zone, offset, 0x1190)
-    _readonly_text(extra, "channel_vox", "Channel VOX",
-                   "Unknown bitmap index" if vox is None else _enabled(vox))
+    if vox is None:
+        _readonly_text(extra, "channel_vox", "Channel VOX",
+                       "Unknown bitmap index")
+    else:
+        _choice(extra, "channel_vox", "Channel VOX",
+                ("Enabled", "Disabled"), _enabled(vox))
     # KPG channel property 0x106: BCL uses the low nibble for analog.
     # Do not infer the digital BCL mapping from other digital standards.
     if mode == 0x44:
-        bcl = _enum(rec[0x15] & 0x0F,
-                    {0: "No", 1: "Carrier only", 2: "Incorrect QT/DQT",
-                     3: "Correct QT/DQT"})
-        _readonly_text(extra, "compander", "Compander",
-                       _enabled(rec[0x31] & 8))
-        _readonly_text(extra, "busy_channel_lockout", "Busy channel lockout", bcl)
+        raw_bcl = rec[0x15] & 0x0F
+        _choice(extra, "compander", "Compander",
+                ("Enabled", "Disabled"), _enabled(rec[0x31] & 8))
+        if raw_bcl < len(BCL_OPTIONS):
+            _choice(extra, "busy_channel_lockout", "Busy channel lockout",
+                    BCL_OPTIONS, BCL_OPTIONS[raw_bcl])
+        else:
+            _readonly_text(extra, "busy_channel_lockout", "Busy channel lockout",
+                           "Unrecognized value (%d)" % raw_bcl)
 
 
 def _tone(raw):
@@ -546,6 +626,16 @@ def _tone(raw):
     if raw / 10.0 in chirp_common.TONES:
         return ("Tone", raw / 10.0, None)
     raise errors.RadioError("Unknown analog tone encoding 0x%04X" % raw)
+
+
+def _image_locked(method):
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        if self._mmap is None:
+            return method(self, *args, **kwargs)
+        with self._mmap._tk3701d_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 @directory.register
@@ -572,11 +662,10 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
     def get_prompts(cls):
         prompts = chirp_common.RadioPrompts()
         prompts.info = (
-            "Experimental TK-3701D v0.3.0: read-only preview. "
-            "Separate zone views, read-only general and channel settings. "
-            "Digital channels are shown as DIG (dPMR) with decoded Common ID. "
-            "Common ID still awaits verification against radio announcements. "
-            "Do not upload."
+            "Experimental TK-3701D v0.4.0: offline editor. "
+            "Edit existing channels only; save changes to a NEW image file. "
+            "Upload is disabled; no radio configuration will be written. "
+            "Radio validation of the edited fields is still pending."
         )
         prompts.pre_download = (
             "1. Turn the TK-3701D off.\n"
@@ -584,9 +673,10 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
             "3. Turn the radio on, then click OK.\n"
             "4. Power-cycle the radio after the download or any error."
         )
-        prompts.pre_upload = "Upload is disabled in this read-only preview."
+        prompts.pre_upload = "Upload is disabled in this offline editor."
         return prompts
 
+    @_image_locked
     def get_features(self):
         rf = chirp_common.RadioFeatures()
         is_parent = self._zone_number is None
@@ -613,11 +703,29 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         rf.valid_skips = ["", "S"]
         rf.valid_characters = chirp_common.CHARSET_ASCII
         rf.valid_name_length = 19 if is_parent else 16
+        # The grid's tone/code choices follow the actual, unchanged table.
+        if self._mmap is not None:
+            entries = _tone_entries(self._mmap.get_packed())
+            ctcss = sorted({entry[2] for entry in entries.values()
+                            if entry[1] == "Tone"})
+            dtcs = sorted({entry[2] for entry in entries.values()
+                           if entry[1] == "DTCS"})
+            if ctcss:
+                rf.valid_tones = ctcss
+            if dtcs:
+                rf.valid_dtcs_codes = dtcs
         return rf
 
     def process_mmap(self):
         self._channels = _parse_channels(self._mmap.get_packed())
+        if not hasattr(self._mmap, "_tk3701d_lock"):
+            self._mmap._tk3701d_lock = threading.RLock()
 
+    @_image_locked
+    def save_mmap(self, filename):
+        return super().save_mmap(filename)
+
+    @_image_locked
     def get_sub_devices(self):
         if self._zone_number is not None or self._mmap is None:
             return []
@@ -643,14 +751,16 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
             return number
         return (self._zone_number - 1) * CHANNELS_PER_ZONE + number
 
+    @_image_locked
     def get_settings(self):
         """Read-only information; do not infer settings from unknown bytes."""
         if self._mmap is None:
             return RadioSettings()
         data = self._mmap.get_packed()
+        self._channels = _parse_channels(data)
         info = RadioSettingGroup("image_info", "Radio / image information")
         _readonly_text(info, "driver_version", "Driver version", DRIVER_VERSION)
-        _readonly_text(info, "access", "Access", "Read only - no upload")
+        _readonly_text(info, "access", "Access", "Offline editor - no radio upload")
         _readonly_text(info, "model", "Model identification",
                        _name(data[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+8]))
         _readonly_text(info, "model_label", "Stored model name", _name(data[0x620:0x62C]))
@@ -684,7 +794,7 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         return RadioSettings(info, audio, vox, zones, diagnostic)
 
     def set_settings(self, settings):
-        raise errors.RadioError("Changing settings is disabled in this read-only preview.")
+        raise errors.RadioError("General settings are read-only in this offline editor.")
 
     def sync_in(self):
         if self._zone_number is not None:
@@ -720,21 +830,231 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         # Keep this as the first and only operation: not a single serial
         # byte may be sent by an upload attempt.
         raise errors.RadioError(
-            "Upload disabled: TK-3701D v0.3.0 is a read-only preview.")
+            "Upload disabled: TK-3701D v0.4.0 only edits local images.")
 
+    def _plan_memory_update(self, memory):
+        """Construct and validate a patch, without touching the live map.
+
+        No record creation, mode change, split/offset change, arbitrary
+        frequency, or global/lock adjustment. Validate all changes before
+        applying even one byte. Unknown field values are preserved.
+        """
+        if self._mmap is None:
+            raise errors.RadioError("Read or open a radio image first")
+        original = self._mmap.get_packed()
+        if original[MODEL_SIGNATURE_OFFSET:MODEL_SIGNATURE_OFFSET+8] != MODEL_SIGNATURE:
+            raise errors.RadioError("Image model signature does not match TK-3701D")
+        self._channels = _parse_channels(original)
+        number = self._flat_number(memory.number)
+        row = self._channels.get(number)
+        if row is None:
+            raise errors.RadioError("Adding channels is not supported")
+        old = self.get_memory(memory.number)
+        if memory.empty:
+            raise errors.RadioError("Deleting channels is not supported")
+        for field in old.immutable:
+            # These are derived displays of the current programmed data.
+            # Ignore incoming values, including older values used by Undo;
+            # they cannot be independently encoded by the editor.
+            if field in ("rtone", "rx_dtcs", "comment"):
+                continue
+            if getattr(memory, field) != getattr(old, field):
+                raise errors.RadioError("Field %s is read-only" % field)
+
+        zone, _, _, _, rx, tx, rxtone, txtone, mode, offset = row
+        rec = bytearray(original[offset:offset+RECORD_SIZE])
+        patch = bytearray(original)
+        if memory.freq != rx:
+            if tx != rx or not _frequency_table_number(rec[0x33], rx, mode):
+                raise errors.RadioError("Cannot edit an unverified frequency record")
+            # KPG updates both simplex frequencies and the one-based table
+            # selector together (0x06, 0x0A, 0x33).
+            if type(memory.freq) is not int:
+                raise errors.RadioError("An integer frequency in Hz is required")
+            selector = _frequency_selector(memory.freq, mode)
+            struct.pack_into("<II", rec, 6, memory.freq, memory.freq)
+            rec[0x33] = selector
+
+        old_extra = {e.get_name(): e for e in old.extra}
+        new_extra = {}
+        for e in memory.extra:
+            key = e.get_name()
+            if key in new_extra:
+                raise errors.RadioError("Duplicate extra field %s" % key)
+            new_extra[key] = e
+        def value(key):
+            if key not in new_extra:
+                return None
+            before = old_extra.get(key)
+            after = new_extra[key]
+            if before is None:
+                raise errors.RadioError("Unsupported channel property %s" % key)
+            if not before.value.get_mutable():
+                if after.value.changed():
+                    raise errors.RadioError("Property %s is read-only" % key)
+                return None  # calculated display values, never written
+            return str(after.value) if str(after.value) != str(before.value) else None
+
+        # Frequency and scan are regular CHIRP columns. Scan/VOX use
+        # shared bitmaps; preserve every bit for the other channels.
+        def update_flag(bitmap, asserted):
+            address = _channel_bitmap_address(original, zone, offset, bitmap)
+            if address is None:
+                raise errors.RadioError("Unknown channel bitmap index")
+            pos, mask = address
+            if asserted:
+                patch[pos] |= mask
+            else:
+                patch[pos] &= ~mask
+
+        if memory.skip != old.skip:
+            if memory.skip not in ("", "S"):
+                raise errors.RadioError("Unsupported scan selection")
+            update_flag(0x700, memory.skip == "S")
+
+        channel_vox = value("channel_vox")
+        if channel_vox is not None:
+            if channel_vox not in ("Enabled", "Disabled"):
+                raise errors.RadioError("Unknown VOX selection")
+            update_flag(0x1190, channel_vox == "Disabled")
+
+        if mode == 0x44:
+            # Standard TSQL/DTCS fields or the per-channel QT/DQT
+            # dropdown both select from the same existing table.
+            entries = _tone_entries(original)
+            entry_no = _tone_table_number(original, rec[0x1D], rxtone, txtone)
+            selected = value("tone_table")
+            columns_changed = (memory.tmode != old.tmode or
+                               (memory.tmode == "TSQL" and memory.ctone != old.ctone) or
+                               (memory.tmode == "DTCS" and memory.dtcs != old.dtcs))
+            requested = None
+            if not columns_changed and selected is None and (
+                    memory.ctone != old.ctone or memory.dtcs != old.dtcs):
+                raise errors.RadioError("Select the tone mode or use the QT/DQT dropdown")
+            if selected is not None:
+                requested = _tone_table_options(original).get(selected)
+                if requested is None:
+                    raise errors.RadioError("Unknown QT/DQT table selection")
+            if columns_changed:
+                if memory.tmode == "TSQL":
+                    preferred = ("Tone", memory.ctone)
+                elif memory.tmode == "DTCS" and memory.dtcs_polarity == "NN":
+                    preferred = ("DTCS", memory.dtcs)
+                else:
+                    raise errors.RadioError(
+                        "Use matching TSQL or normal-polarity DTCS from the stored table; "
+                        "tone-off, split tones and new table entries are not yet editable")
+                matches = [n for n, entry in entries.items() if entry[1:3] == preferred]
+                if not matches:
+                    raise errors.RadioError("Tone not in this radio's QT/DQT table; "
+                                            "use the channel properties dropdown")
+                if requested is not None and requested not in matches:
+                    raise errors.RadioError("Tone columns conflict with QT/DQT table selection")
+                requested = requested if requested is not None else matches[0]
+            if requested is not None:
+                if entry_no not in entries:
+                    raise errors.RadioError("Original QT/DQT selector is unverified")
+                # RX and TX tone words are symmetric and a single selector
+                # points at the existing pair; never edit the shared table.
+                struct.pack_into("<HH", rec, 0x0E, *entries[requested][0])
+                rec[0x1D] = requested
+            compander = value("compander")
+            if compander is not None:
+                if compander not in ("Enabled", "Disabled"):
+                    raise errors.RadioError("Unknown compander selection")
+                rec[0x31] = ((rec[0x31] & ~8) |
+                             (8 if compander == "Disabled" else 0))
+            bcl = value("busy_channel_lockout")
+            if bcl is not None:
+                if bcl not in BCL_OPTIONS:
+                    raise errors.RadioError("Unknown Busy Channel Lockout selection")
+                if bcl in BCL_OPTIONS[2:] and (rec[0x0E:0x10] in (b"\xff\xff", b"\0\0")):
+                    raise errors.RadioError("Tone-based lockout requires an analog tone")
+                rec[0x15] = (rec[0x15] & 0xF0) | BCL_OPTIONS.index(bcl)
+        else:
+            common_id = value("common_id")
+            if common_id is not None:
+                try:
+                    cid = int(common_id)
+                except (ValueError, TypeError):
+                    raise errors.RadioError("Common ID must be an integer")
+                if not 1 <= cid <= 255:
+                    raise errors.RadioError("Common ID must be 1-255")
+                rec[COMMON_ID_OFFSET] = cid
+
+        # Fail closed for unknown extra properties. Read-only calculated
+        # fields may have changed display text but cannot modify the image.
+        for key in new_extra:
+            value(key)
+
+        patch[offset:offset+RECORD_SIZE] = rec
+        candidate = bytes(patch)
+        # Reparse before committing, and verify layout did not move.
+        new_rows = _parse_channels(candidate)
+        if set(new_rows) != set(self._channels):
+            raise errors.RadioError("Channel layout changed unexpectedly")
+        for n in self._channels:
+            if n != number and new_rows[n] != self._channels[n]:
+                raise errors.RadioError("Another channel changed unexpectedly")
+
+        # Narrow byte allowlist. Check before committing to the shared map.
+        allowed = {offset+x for x in range(6, 14)} | {offset+0x33}
+        if mode == 0x44:
+            allowed |= {offset+x for x in (0x0E,0x0F,0x10,0x11,0x1D,0x15,0x31)}
+        else:
+            allowed.add(offset+COMMON_ID_OFFSET)
+        for bitmap in (0x700, 0x1190):
+            address = _channel_bitmap_address(original, zone, offset, bitmap)
+            if address is not None:
+                pos, mask = address
+                if (candidate[pos] ^ original[pos]) & ~mask:
+                    raise errors.RadioError("Another channel's bitmap bit changed")
+                allowed.add(pos)
+        changes = [(i, byte) for i, byte in enumerate(candidate)
+                   if byte != original[i]]
+        if any(i not in allowed for i, _ in changes):
+            raise errors.RadioError("Unexpected change outside editable channel fields")
+        return original, changes, new_rows
+
+    @_image_locked
+    def validate_memory(self, memory):
+        try:
+            self._plan_memory_update(memory)
+        except (errors.RadioError, errors.InvalidMemoryLocation, ValueError,
+                TypeError, KeyError) as exc:
+            return [chirp_common.ValidationError(str(exc))]
+        return []
+
+    @_image_locked
     def set_memory(self, memory):
-        raise errors.RadioError("Editing is disabled in this read-only preview.")
+        original, changes, new_rows = self._plan_memory_update(memory)
+        if self._mmap.get_packed() != original:
+            raise errors.RadioError("Image changed during validation; reload the channel")
+        # Update the shared map in place, not a new MemoryMapBytes object.
+        # Parent and zone tabs all see the same changed bytes.
+        for position, byte in changes:
+            self._mmap[position] = byte
+        self._channels = new_rows
+        LOG.info("Offline edit, channel %s: %d bytes changed (no serial I/O)",
+                 memory.number, len(changes))
 
     def erase_memory(self, number):
-        raise errors.RadioError("Deleting is disabled in this read-only preview.")
+        raise errors.RadioError("Deleting channels is disabled in this offline editor.")
 
+    @_image_locked
     def get_memory(self, number):
         flat_number = self._flat_number(number)
+        # Zone instances share bytes, not a cached parse. Refresh every
+        # read so that edits made in another view are immediately visible.
+        self._channels = _parse_channels(self._mmap.get_packed())
         mem = chirp_common.Memory(number=number)
         row = self._channels.get(flat_number)
         if row is None:
             mem.empty = True
-            mem.immutable = ["empty"]
+            mem.immutable = ["empty", "name", "freq", "offset", "duplex",
+                             "mode", "tmode", "rtone", "ctone", "dtcs",
+                             "rx_dtcs", "dtcs_polarity", "cross_mode",
+                             "tuning_step", "skip", "power", "comment"]
             return mem
         (zone, label, channel, name, rx, tx, rxtone, txtone, mode,
          offset) = row
@@ -755,6 +1075,19 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         mem.comment = "%s / channel %d" % (label, channel)
         data = self._mmap.get_packed()
         rec = data[offset:offset+RECORD_SIZE]
+        # Give inactive alternate-tone columns a valid default. This also
+        # lets CHIRP change TSQL <-> DTCS without an invalid intermediate
+        # value such as D023, which is not present in the stock table.
+        entries = _tone_entries(data)
+        ctcss = [entry[2] for entry in entries.values() if entry[1] == "Tone"]
+        dtcs = [entry[2] for entry in entries.values() if entry[1] == "DTCS"]
+        if ctcss and mem.ctone not in ctcss:
+            mem.ctone = ctcss[0]
+            mem.rtone = ctcss[0]
+        if dtcs and mem.dtcs not in dtcs:
+            mem.dtcs = dtcs[0]
+            mem.rx_dtcs = dtcs[0]
+        tone_table = None
         freq_table = _frequency_table_number(rec[0x33], rx, mode)
         if freq_table:
             mem.comment += " | Table %s" % freq_table
@@ -774,12 +1107,18 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
             tone_table = _tone_table_number(data, rec[0x1D], rxtone, txtone)
             if tone_table is not None:
                 mem.comment += " | QT/DQT %d" % tone_table
-                _readonly_text(extra, "tone_table", "QT/DQT table", tone_table)
+                entries = _tone_entries(data)
+                if tone_table in entries:
+                    _choice(extra, "tone_table", "QT/DQT table",
+                            _tone_table_options(data), entries[tone_table][3])
+                else:
+                    _readonly_text(extra, "tone_table", "QT/DQT table", tone_table)
         else:
             common_id = rec[COMMON_ID_OFFSET]
             if 1 <= common_id <= 255:
                 mem.comment += " | dPMR Common ID %d" % common_id
-                _readonly_text(extra, "common_id", "Common ID", common_id)
+                extra.append(RadioSetting("common_id", "Common ID",
+                             RadioSettingValueInteger(1, 255, common_id)))
             else:
                 mem.comment += " | dPMR Common ID unknown"
                 _readonly_text(extra, "common_id", "Common ID",
@@ -789,14 +1128,21 @@ class TK3701DRadio(chirp_common.CloneModeRadio):
         _channel_settings(extra, mem, data, zone, offset, mode, rec)
         mem.extra = extra
         mem.immutable = [
-            "empty", "name", "freq", "offset", "duplex", "mode",
-            "tmode", "rtone", "ctone", "dtcs", "rx_dtcs",
-            "dtcs_polarity", "cross_mode", "tuning_step", "skip",
-            "power", "comment",
+            "empty", "name", "offset", "duplex", "mode",
+            "rtone", "rx_dtcs", "dtcs_polarity", "cross_mode",
+            "tuning_step", "power", "comment",
         ]
+        if not freq_table or rx != tx:
+            mem.immutable.append("freq")
+        if mode != 0x44 or tone_table not in _tone_entries(data):
+            mem.immutable.extend(("tmode", "ctone", "dtcs"))
+        if _channel_bitmap_address(data, zone, offset, 0x700) is None:
+            mem.immutable.append("skip")
         return mem
 
+    @_image_locked
     def get_raw_memory(self, number):
+        self._channels = _parse_channels(self._mmap.get_packed())
         row = self._channels.get(self._flat_number(number))
         if row is None:
             return "Empty channel"
